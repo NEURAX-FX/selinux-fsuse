@@ -30,4 +30,6 @@ printf '%s\n' 'fs_use_xattr zfs u:object_r:labeledfs:s0' > "$rule" || exit 1
 
 每次写入一条 `fs_use_xattr <filesystem> <context>`。模块要求已初始化的 SELinux 处于 Enforcing，调用方须通过 `security:load_policy` 权限检查。重复提交相同规则会成功，已有冲突规则会返回 `EEXIST`。
 
+写入时复用现行策略的符号表和 SID 表，通过 RCU 发布新增的文件系统规则。临时序列化用于校准 `/sys/fs/selinux/policy` 的导出长度，缓冲区由 `vmalloc` 分配。
+
 超级块在首次挂载时选定标签行为。规则中的上下文用于文件系统本身，单个 inode 的标签来自 `security.selinux` 扩展属性。规则随当前内存策略生效。若随后加载的完整策略省略了该规则，应在下次创建目标超级块之前重新提交。

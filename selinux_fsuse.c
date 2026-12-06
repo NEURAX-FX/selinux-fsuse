@@ -7,10 +7,14 @@
 #include <linux/slab.h>
 #include <linux/utsname.h>
 #include <linux/vmalloc.h>
-#include <asm/unaligned.h>
+#include <net/netlabel.h>
 #include <generated/utsrelease.h>
 
 #include "avc.h"
+#include "avc_ss.h"
+#include "ima.h"
+#include "netlabel.h"
+#include "xfrm.h"
 #include "ss/services.h"
 
 /* Fixed imports resolved by the target's BakaSU module loader. */
@@ -20,8 +24,11 @@ FSUSE_IMPORT(avc_has_perm);
 FSUSE_IMPORT(sidtab_search_entry_force);
 FSUSE_IMPORT(ebitmap_cmp);
 FSUSE_IMPORT(policydb_write);
-FSUSE_IMPORT(security_load_policy);
-FSUSE_IMPORT(selinux_policy_commit);
+FSUSE_IMPORT(ebitmap_cpy);
+FSUSE_IMPORT(ebitmap_destroy);
+FSUSE_IMPORT(avc_ss_reset);
+FSUSE_IMPORT(selnl_notify_policyload);
+FSUSE_IMPORT(selinux_status_update_policyload);
 
 /* Address constants in data use ABS64, supported by the arm64 module loader.
  * READ_ONCE keeps Clang from rematerializing weak addresses through the GOT.
@@ -29,82 +36,90 @@ FSUSE_IMPORT(selinux_policy_commit);
 static struct selinux_state * const state_ref = &selinux_state;
 static const void * const required_functions[] __initconst = {
 	avc_has_perm, sidtab_search_entry_force, ebitmap_cmp, policydb_write,
-	security_load_policy, selinux_policy_commit,
+	ebitmap_cpy, ebitmap_destroy, avc_ss_reset, selnl_notify_policyload,
+	selinux_status_update_policyload,
 };
 
-/* Called under policy_mutex. The temporary list head and the borrowed
- * context exist only while encoding the policy. The native loader validates
- * and owns every object it publishes, including the new filesystem rule.
+/* Measure the writer's output: the input length can be stale after KSU edits.
+ * The bound is the existing one for type self-bits and the new MLS context.
  */
-static int load_fsuse(struct selinux_state *state, struct policydb *active,
-		      char *fs, struct context *ctx)
+static int measure_policy(struct policydb *db, size_t fs_len)
 {
-	struct ocontext rule = {
-		.u.name = fs,
-		.v.behavior = SECURITY_FS_USE_XATTR,
-		.context[0] = *ctx,
-		.next = active->ocontexts[OCON_FSUSE],
-	};
-	struct selinux_load_state load = {};
 	struct policy_file out;
-	struct policydb *view;
-	char *image;
-	size_t capacity, length, extra;
-	u32 flags;
+	size_t capacity, extra;
+	void *image;
 	int ret;
 
-	/* The writer uses a u32 start and u64 mask per nonempty category
-	 * word. Allow both MLS levels and the type self-bits materialized
-	 * by policydb_read(), as in BakaSU's ksu_dup_policydb().
-	 */
-	extra = 2 * DIV_ROUND_UP_ULL(active->p_cats.nprim, 64) * 12 +
-		(size_t)active->p_types.nprim * 12 + 64 + strlen(fs);
-	if (check_add_overflow(active->len, extra, &capacity))
+	extra = 2 * DIV_ROUND_UP_ULL(db->p_cats.nprim, 64) * 12 +
+		(size_t)db->p_types.nprim * 12 + 64 + fs_len;
+	if (check_add_overflow(db->len, extra, &capacity))
 		return -EOVERFLOW;
-	view = kmemdup(active, sizeof(*view), GFP_KERNEL);
-	if (!view)
+	image = vmalloc(capacity);
+	if (!image)
 		return -ENOMEM;
-	image = kvmalloc(capacity, GFP_KERNEL);
-	if (!image) {
-		kfree(view);
-		return -ENOMEM;
-	}
-	view->ocontexts[OCON_FSUSE] = &rule;
 	out.data = image;
 	out.len = capacity;
-	ret = policydb_write(view, &out);
-	kfree(view);
+	ret = policydb_write(db, &out);
+	if (!ret)
+		db->len = capacity - out.len;
+	vfree(image);
+	return ret;
+}
+
+/* As in security_set_bools(), publish a new policy header under policy_mutex.
+ * The new header takes ownership of the unchanged tables, SID table and map.
+ * Prepending one owned node also leaves the old list valid for RCU readers.
+ */
+static int add_fsuse(struct selinux_state *state, struct selinux_policy *old,
+		     const char *fs, const struct context *ctx)
+{
+	struct selinux_policy *new;
+	struct ocontext *rule;
+	u32 seqno;
+	int ret = -ENOMEM;
+
+	lockdep_assert_held(&state->policy_mutex);
+	new = kmemdup(old, sizeof(*old), GFP_KERNEL);
+	if (!new)
+		return -ENOMEM;
+	rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+	if (!rule)
+		goto free_header;
+	rule->u.name = kstrdup(fs, GFP_KERNEL);
+	if (!rule->u.name)
+		goto free_rule;
+	ret = context_cpy(&rule->context[0], ctx);
 	if (ret)
-		goto out_free;
-	length = capacity - out.len;
-
-	/* This Android writer omits the two downstream netlink flags. The
-	 * config word follows magic, identifier size, identifier and version.
-	 */
-	{
-		const size_t off = 3 * sizeof(__le32) + strlen(POLICYDB_STRING);
-
-		if (length < off + sizeof(__le32)) {
-			ret = -EINVAL;
-			goto out_free;
-		}
-		flags = get_unaligned_le32(image + off);
-		if (active->android_netlink_route)
-			flags |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
-		if (active->android_netlink_getneigh)
-			flags |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
-		put_unaligned_le32(flags, image + off);
+		goto free_name;
+	rule->v.behavior = SECURITY_FS_USE_XATTR;
+	rule->next = old->policydb.ocontexts[OCON_FSUSE];
+	new->policydb.ocontexts[OCON_FSUSE] = rule;
+	ret = measure_policy(&new->policydb, strlen(fs));
+	if (ret) {
+		context_destroy(&rule->context[0]);
+		goto free_name;
 	}
 
-	ret = security_load_policy(state, image, length, &load);
-	if (!ret) {
-		/* Classes and booleans are identical, including their indexes. */
-		selinux_policy_commit(state, &load);
-		audit_log(audit_context(), GFP_KERNEL, AUDIT_MAC_POLICY_LOAD,
-			  "lsm=selinux op=fs_use_xattr fstype=%s res=1", fs);
-	}
-out_free:
-	kvfree(image);
+	seqno = ++new->latest_granting;
+	rcu_assign_pointer(state->policy, new);
+	synchronize_rcu();
+	kfree(old);
+	avc_ss_reset(state->avc, seqno);
+	selnl_notify_policyload(seqno);
+	selinux_status_update_policyload(state, seqno);
+	selinux_netlbl_cache_invalidate();
+	selinux_xfrm_notify_policyload();
+	selinux_ima_measure_state_locked(state);
+	audit_log(audit_context(), GFP_KERNEL, AUDIT_MAC_POLICY_LOAD,
+		  "lsm=selinux op=fs_use_xattr fstype=%s res=1", fs);
+	return 0;
+
+free_name:
+	kfree(rule->u.name);
+free_rule:
+	kfree(rule);
+free_header:
+	kfree(new);
 	return ret;
 }
 
@@ -152,7 +167,7 @@ static int add_rule(char *fs, const char *label)
 			goto unlock;
 		}
 	}
-	ret = load_fsuse(state, &policy->policydb, fs, &entry->context);
+	ret = add_fsuse(state, policy, fs, &entry->context);
 unlock:
 	mutex_unlock(&state->policy_mutex);
 	return ret;
